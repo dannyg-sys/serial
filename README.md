@@ -198,3 +198,7 @@ and via `serial read`.
 - The API binds to `127.0.0.1` only — not reachable from other machines.
 - The receive buffer retains the last ~1 MiB for the API.
 - Non-standard baud rates use the macOS `IOSSIOSPEED` ioctl.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
