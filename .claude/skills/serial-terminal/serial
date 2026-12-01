@@ -53,12 +53,31 @@ EOF
 _get()  { curl -fsS "${BASE}$1"; }
 _post() { curl -fsS -X POST "${BASE}$1" "${@:2}"; }
 
+# "App is king": the app owns every connection. If it isn't running, start it in the background
+# (no focus steal) and wait for its API. Returns non-zero if it was already running or didn't come up.
+start_app() {
+  pgrep -x SerialTerminal >/dev/null && return 1
+  local here app
+  here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+  app="$here/../../../SerialTerminal.app"
+  if [[ -d "$app" ]]; then open -g "$app"; else open -g -b com.local.serialterminal; fi || return 1
+  for _ in $(seq 1 40); do
+    curl -fsS -m 1 "${BASE}/status" >/dev/null 2>&1 && return 0
+    sleep 0.25
+  done
+  return 1
+}
+
 require_app() {
-  if ! curl -fsS -m 2 "${BASE}/status" >/dev/null 2>&1; then
-    echo "error: SerialTerminal.app is not reachable at ${BASE}" >&2
-    echo "       launch the app (open SerialTerminal.app) first." >&2
-    exit 1
+  curl -fsS -m 2 "${BASE}/status" >/dev/null 2>&1 && return 0
+  start_app && return 0
+  echo "error: SerialTerminal.app is not reachable at ${BASE}" >&2
+  if pgrep -x SerialTerminal >/dev/null; then
+    echo "       the app is running but no window serves that port (see: serial sessions)" >&2
+  else
+    echo "       and it could not be started (build it with scripts/build-app.sh)" >&2
   fi
+  exit 1
 }
 
 cmd="${1:-status}"; shift || true
@@ -70,6 +89,7 @@ case "$cmd" in
   ports)   require_app; _get /ports;  echo ;;
 
   sessions)
+    pgrep -x SerialTerminal >/dev/null || start_app || true
     # Any live window's /sessions returns the full registry — scan for one.
     for p in $(seq 8765 8775); do
       resp="$(curl -fsS -m1 "http://${HOST}:$p/sessions" 2>/dev/null)" || continue

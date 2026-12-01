@@ -14,9 +14,55 @@ struct ToolError: Error { let message: String }
 
 final class Box<T> { var value: T; init(_ v: T) { value = v } }
 
-/// One call to the app's control API. Throws with a readable message.
+struct Unreachable: Error {}
+
+/// One call to the app's control API. If the app isn't running at all, start it (in the background,
+/// the app still owns every connection) and retry once its API answers. Throws with a readable message.
 func api(_ method: String, _ path: String, port: Int, body: [String: Any]? = nil,
          timeout: TimeInterval = 20) throws -> [String: Any] {
+    do {
+        return try rawAPI(method, path, port: port, body: body, timeout: timeout)
+    } catch is Unreachable {
+        guard startApp(waitingFor: port) else {
+            throw ToolError(message: "Serial Terminal is not reachable on port \(port)"
+                            + (appRunning() ? " (no window on that port — see `sessions`)" : " and could not be started"))
+        }
+        do { return try rawAPI(method, path, port: port, body: body, timeout: timeout) }
+        catch is Unreachable { throw ToolError(message: "Serial Terminal is not reachable on port \(port)") }
+    }
+}
+
+func run(_ tool: String, _ args: [String]) -> Int32 {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: tool)
+    p.arguments = args
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return -1 }
+    p.waitUntilExit()
+    return p.terminationStatus
+}
+
+func appRunning() -> Bool { run("/usr/bin/pgrep", ["-x", "SerialTerminal"]) == 0 }
+
+/// Launch SerialTerminal.app (the bundle this shim lives in, else by bundle id) without stealing focus,
+/// then wait up to ~10 s for its API. Returns false if it was already running or didn't come up.
+func startApp(waitingFor port: Int) -> Bool {
+    guard !appRunning() else { return false }
+    var args = ["-g"]
+    let app = Bundle.main.executableURL?.resolvingSymlinksInPath()
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    if let app, app.pathExtension == "app" { args.append(app.path) } else { args += ["-b", "com.local.serialterminal"] }
+    guard run("/usr/bin/open", args) == 0 else { return false }
+    for _ in 0..<40 {
+        if (try? rawAPI("GET", "/status", port: port, timeout: 1)) != nil { return true }
+        Thread.sleep(forTimeInterval: 0.25)
+    }
+    return false
+}
+
+func rawAPI(_ method: String, _ path: String, port: Int, body: [String: Any]? = nil,
+            timeout: TimeInterval = 20) throws -> [String: Any] {
     guard let url = URL(string: "http://127.0.0.1:\(port)\(path)") else {
         throw ToolError(message: "bad request path")
     }
@@ -27,12 +73,11 @@ func api(_ method: String, _ path: String, port: Int, body: [String: Any]? = nil
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     }
     let sem = DispatchSemaphore(value: 0)
-    let result = Box<Result<[String: Any], ToolError>>(.failure(ToolError(message: "no response")))
+    let result = Box<Result<[String: Any], Error>>(.failure(ToolError(message: "no response")))
     URLSession.shared.dataTask(with: req) { data, _, err in
         defer { sem.signal() }
         if err != nil {
-            result.value = .failure(ToolError(message:
-                "Serial Terminal is not reachable on port \(port) — open the app first"))
+            result.value = .failure(Unreachable())
             return
         }
         let obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any] ?? [:]
@@ -103,10 +148,11 @@ func call(_ name: String, _ a: [String: Any]) throws -> String {
     let port = (a["port"] as? Int) ?? defaultPort
     switch name {
     case "sessions":
+        if !appRunning() { _ = startApp(waitingFor: defaultPort) }
         for p in 8765...8775 {
-            if let r = try? api("GET", "/sessions", port: p, timeout: 1) { return pretty(r["sessions"] ?? []) }
+            if let r = try? rawAPI("GET", "/sessions", port: p, timeout: 1) { return pretty(r["sessions"] ?? []) }
         }
-        throw ToolError(message: "no Serial Terminal window found — open the app first")
+        throw ToolError(message: "no Serial Terminal window found and the app could not be started")
 
     case "status":
         return pretty(try api("GET", "/status", port: port))
