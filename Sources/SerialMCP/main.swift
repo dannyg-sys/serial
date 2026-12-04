@@ -107,10 +107,10 @@ func tool(_ name: String, _ description: String, _ props: [String: Any] = [:],
 let str: [String: Any] = ["type": "string"]
 let tools: [[String: Any]] = [
     tool("sessions", "List the open Serial Terminal windows: each is one connection with its own API port."),
-    tool("status", "Connection state of a window: kind (serial / ssh / hid), label, linked (hid), byte counters."),
+    tool("status", "Connection state of a window: kind (serial / ssh / hid), label, linked and pairing (hid: unpaired / pairing / paired / refused), byte counters."),
     tool("list_dongles", "List the HID keyboard-bridge dongles in Bluetooth range. Each name ends in a 4-character id that is also shown on the dongle's display. A dongle already linked by a window is not listed."),
     tool("connect_hid",
-         "Connect a window to a Bluetooth HID keyboard-bridge dongle. Text sent afterwards is typed as a USB keyboard on whatever device that dongle is plugged into (TV, headless box, login prompt). If several dongles are in range a name is required: ask the user which one (the id is on its display) rather than guessing.",
+         "Connect a window to a Bluetooth HID keyboard-bridge dongle. Text sent afterwards is typed as a USB keyboard on whatever device that dongle is plugged into (TV, headless box, login prompt). If several dongles are in range a name is required: ask the user which one (the id is on its display) rather than guessing. Only works with a dongle the user has paired with this Mac. Pairing is a human step: if the answer says to type a PIN or reset the dongle, pass that on and wait; never try to pair it or answer the PIN prompt yourself.",
          ["name": ["type": "string", "description": "The dongle's name or just its 4-character id, e.g. F0A8"]]),
     tool("connect_serial", "Open a local serial port in a window.",
          ["device": ["type": "string", "description": "e.g. /dev/cu.usbserial-1420"],
@@ -169,7 +169,10 @@ func call(_ name: String, _ a: [String: Any]) throws -> String {
             Thread.sleep(forTimeInterval: 1)
             let s = try api("GET", "/status", port: port)
             if (s["linked"] as? Bool) == true { return "linked to the dongle" }
-            if (s["connected"] as? Bool) == false { break }
+            if (s["connected"] as? Bool) == false {
+                if let text = s["pairingMessage"] as? String { throw ToolError(message: text) }
+                break
+            }
         }
         let log = (try? api("GET", "/read?offset=0", port: port))?["text"] as? String ?? ""
         throw ToolError(message: "could not link to the dongle. \(log)")

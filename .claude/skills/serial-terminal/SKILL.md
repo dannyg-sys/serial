@@ -69,6 +69,11 @@ Bluetooth; whatever is written to that connection is typed on the target.
 - There can be several dongles, each plugged into a different device. With more
   than one in range `serial hid` without an id is refused. Never guess: the id is
   printed on each dongle's display, so ask the user which one is in the target.
+- A dongle only works with the one computer it is paired with. `serial status` shows
+  `pairing`: `paired`, `pairing` (macOS is asking for the PIN), `unpaired` or
+  `refused` (paired with another computer). **Pairing is a human step.** Use a
+  paired dongle freely, but never try to pair one, answer the PIN prompt or get
+  around it: pass on the message `serial hid` gives and wait for the user.
 - Typing is paced, and every command returns only once the dongle confirmed the
   keys went out (`"typed": true`). No sleep is needed between commands.
 - The link is **write-only**: you cannot see the target's screen. `serial read`

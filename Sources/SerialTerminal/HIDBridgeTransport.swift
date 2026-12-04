@@ -10,6 +10,17 @@ struct HIDParams: Equatable {
     /// Which dongle: its advertised name ("T-Dongle HID F0A8") or just the id
     /// ("F0A8"). Empty = the only one in range; refused if there are several.
     var name: String = ""
+    /// Whether linking may start a pairing (macOS then asks for the PIN). Only for
+    /// connections opened in the window: pairing is a human step, never the API's.
+    var allowPairing = true
+}
+
+/// Where a dongle stands with this computer.
+enum HIDPairing: String {
+    case unpaired       // no computer is paired with it yet
+    case pairing        // macOS is asking for the PIN
+    case paired         // linked over the paired, encrypted connection
+    case refused        // paired with another computer
 }
 
 /// One message of the dongle protocol (first byte = opcode).
@@ -157,9 +168,21 @@ final class HIDBridgeTransport: NSObject, Transport, CBCentralManagerDelegate, C
     static let serviceUUID = CBUUID(string: "6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
     static let rxUUID      = CBUUID(string: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E") // we write
     static let txUUID      = CBUUID(string: "6E400003-B5A3-F393-E0A9-E50E24DCCA9E") // dongle notifies
+    static let stateUUID   = CBUUID(string: "6E400004-B5A3-F393-E0A9-E50E24DCCA9E") // "paired"/"unpaired"
+
+    static let pairingText  = "Pairing: type the PIN shown on the dongle's display"
+    static let refusedText  = "This dongle is paired with another computer. "
+                            + "Hold BOOT on the dongle for 5 seconds to reset it."
+    static let unpairedText = "This dongle is not paired yet. Open it in the Serial Terminal window "
+                            + "(Open Connection ▸ Bluetooth) and type the PIN shown on its display."
+    static let failedText   = "Pairing failed or was cancelled. Connect again for a new PIN."
+    static let staleText    = "The dongle was reset and no longer knows this Mac. Remove it in "
+                            + "System Settings ▸ Bluetooth, then connect again to pair."
 
     var onData: ((Data) -> Void)?
     var onClosed: ((String?) -> Void)?
+    /// Something the user has to do while the connection stays open (nil = nothing).
+    var onNotice: ((String?) -> Void)?
 
     var supportsLineSettings: Bool { false }
     var needsManualWindowSize: Bool { false }   // never type `stty …` into the target
@@ -176,6 +199,12 @@ final class HIDBridgeTransport: NSObject, Transport, CBCentralManagerDelegate, C
     private var central: CBCentralManager?
     private var peripheral: CBPeripheral?
     private var rx: CBCharacteristic?
+    private var tx: CBCharacteristic?
+    private var pairing: HIDPairing?            // nil: not known yet, or firmware without pairing
+    private var pairingMessage: String?
+    private var dongleHasBond: Bool?            // what the dongle itself says
+    private var subscribing = false             // waiting for the link to become secure
+    private var securityRetried = false
     private var linked = false
     private var everLinked = false
     private var pending: [HIDMessage] = []
@@ -201,6 +230,9 @@ final class HIDBridgeTransport: NSObject, Transport, CBCentralManagerDelegate, C
     var isLinked: Bool { q.sync { linked } }
     /// Advertised name of the dongle we are (or were last) linked to.
     var dongleName: String { q.sync { chosenName } }
+
+    /// Pairing state and, if there is something for the user to do, what.
+    var pairingStatus: (state: HIDPairing?, message: String?) { q.sync { (pairing, pairingMessage) } }
 
     /// `wanted` may be the full advertised name or just its trailing id.
     static func matches(_ advertised: String, wanted: String) -> Bool {
@@ -361,8 +393,54 @@ final class HIDBridgeTransport: NSObject, Transport, CBCentralManagerDelegate, C
         dropAll()
         central?.stopScan()
         if let p = peripheral { central?.cancelPeripheralConnection(p) }
-        peripheral = nil; rx = nil; linked = false
+        peripheral = nil; rx = nil; tx = nil; linked = false; subscribing = false
         central = nil
+        onNotice?(nil)
+    }
+
+    private func setPairing(_ state: HIDPairing?, _ message: String? = nil) {
+        pairing = state
+        pairingMessage = message
+        onNotice?(message)
+        if let message { emit(message) }
+    }
+
+    /// Give up on this link and say why. No automatic retry: each one could make
+    /// macOS ask for a PIN again.
+    private func stop(_ state: HIDPairing, _ message: String) {
+        pairing = state
+        pairingMessage = message
+        fail(message)
+    }
+
+    private static func isSecurityError(_ error: Error?) -> Bool {
+        if let e = error as? CBATTError {
+            return [.insufficientAuthentication, .insufficientEncryption,
+                    .insufficientEncryptionKeySize].contains(e.code)
+        }
+        if let e = error as? CBError {
+            return [.peerRemovedPairingInformation, .encryptionTimedOut].contains(e.code)
+        }
+        return false
+    }
+
+    /// The link could not be secured: tell the cases apart for the user.
+    private func securityFailed(_ error: Error?) {
+        if dongleHasBond == true {
+            stop(.refused, Self.refusedText)
+        } else if (error as? CBError)?.code == .peerRemovedPairingInformation {
+            stop(.unpaired, Self.staleText)
+        } else {
+            stop(.unpaired, Self.failedText)
+        }
+    }
+
+    /// Subscribing needs the paired, encrypted link, so this is what makes macOS
+    /// encrypt it (or pair, for a new dongle). Nothing is written before it succeeds.
+    private func subscribe() {
+        guard let p = peripheral, let tx else { return }
+        subscribing = true
+        p.setNotifyValue(true, for: tx)
     }
 
     private func fail(_ reason: String) {
@@ -467,9 +545,18 @@ final class HIDBridgeTransport: NSObject, Transport, CBCentralManagerDelegate, C
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral,
                         error: Error?) {
         let hadWork = inFlight != nil || !pending.isEmpty
-        linked = false; rx = nil; self.peripheral = nil
-        dropAll()
+        let wasSecuring = subscribing
+        linked = false; rx = nil; tx = nil; self.peripheral = nil
+        subscribing = false
         guard isOpen else { return }
+        // Dropped while pairing, or by a dongle that will not let us in. A paired Mac
+        // that merely lost the signal keeps waiting below.
+        if pairing == .pairing || Self.isSecurityError(error)
+            || (wasSecuring && !everLinked && (error as? CBError)?.code == .peripheralDisconnected) {
+            securityFailed(error)
+            return
+        }
+        dropAll()
         emit(hadWork ? "dongle disconnected — unsent input dropped; waiting for it to come back…"
                      : "dongle disconnected — waiting for it to come back…")
         startScan()
@@ -481,23 +568,47 @@ final class HIDBridgeTransport: NSObject, Transport, CBCentralManagerDelegate, C
         guard let s = peripheral.services?.first(where: { $0.uuid == Self.serviceUUID }) else {
             fail("device has no HID-bridge service"); return
         }
-        peripheral.discoverCharacteristics([Self.rxUUID, Self.txUUID], for: s)
+        peripheral.discoverCharacteristics([Self.rxUUID, Self.txUUID, Self.stateUUID], for: s)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService,
                     error: Error?) {
         let chars = service.characteristics ?? []
         rx = chars.first { $0.uuid == Self.rxUUID }
-        guard rx != nil, let tx = chars.first(where: { $0.uuid == Self.txUUID }) else {
+        tx = chars.first { $0.uuid == Self.txUUID }
+        guard rx != nil, tx != nil else {
             fail("device is missing the HID-bridge characteristics"); return
         }
-        peripheral.setNotifyValue(true, for: tx)
+        dongleHasBond = nil
+        if let state = chars.first(where: { $0.uuid == Self.stateUUID }) {
+            peripheral.readValue(for: state)
+        } else {
+            subscribe()                         // firmware from before pairing: an open link
+        }
+    }
+
+    /// The dongle said whether it is paired (with us or with someone else).
+    private func gotDongleState(_ bonded: Bool) {
+        dongleHasBond = bonded
+        if !bonded {
+            // After a drop this means it was reset: don't pop up a PIN prompt unasked.
+            guard params.allowPairing, !everLinked else { stop(.unpaired, Self.unpairedText); return }
+            setPairing(.pairing, Self.pairingText)
+        }
+        subscribe()
     }
 
     func peripheral(_ peripheral: CBPeripheral,
                     didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
-        guard characteristic.uuid == Self.txUUID else { return }
-        if let error { fail("could not subscribe to the dongle: \(error.localizedDescription)"); return }
+        guard characteristic.uuid == Self.txUUID, subscribing else { return }
+        subscribing = false
+        if let error {
+            if pairing == .pairing || Self.isSecurityError(error) { securityFailed(error) }
+            else { fail("could not subscribe to the dongle: \(error.localizedDescription)") }
+            return
+        }
+        setPairing(dongleHasBond == nil ? nil : .paired)
+        securityRetried = false
         linked = true
         everLinked = true
         guardCache = nil
@@ -510,13 +621,31 @@ final class HIDBridgeTransport: NSObject, Transport, CBCentralManagerDelegate, C
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic,
                     error: Error?) {
+        if characteristic.uuid == Self.stateUUID {
+            guard !linked, !subscribing else { return }
+            if let error { fail("could not read the dongle's state: \(error.localizedDescription)"); return }
+            gotDongleState(String(decoding: characteristic.value ?? Data(), as: UTF8.self) == "paired")
+            return
+        }
         guard characteristic.uuid == Self.txUUID else { return }
+        securityRetried = false
         finish(confirmed: true)                 // the dongle's "ok": typing is done
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic,
                     error: Error?) {
         guard let error else { return }
+        // Refused for lack of security means the dongle never took it, so sending the
+        // same message again cannot type it twice. Any other failure is not resent.
+        if Self.isSecurityError(error), let m = inFlight {
+            guard !securityRetried else { securityFailed(error); return }
+            securityRetried = true
+            ackTimer?.cancel(); ackTimer = nil
+            inFlight = nil
+            pending.insert(m, at: 0)
+            pump()                              // macOS secures the link before this one goes out
+            return
+        }
         emit("write failed: \(error.localizedDescription)")
         finish(confirmed: false)
     }

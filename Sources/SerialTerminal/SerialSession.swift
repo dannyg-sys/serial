@@ -13,6 +13,7 @@ final class SerialSession: ObservableObject {
     @Published var isConnected = false
     @Published var connectedPort: String? = nil
     @Published var lastError: String? = nil
+    @Published var connectionNotice: String? = nil   // something the user must do, e.g. type a PIN
     @Published var rxBytes: Int = 0
     @Published var txBytes: Int = 0
     @Published var localEcho: Bool = false     // device usually echoes; off avoids doubles
@@ -116,6 +117,9 @@ final class SerialSession: ObservableObject {
         let t = makeTransport(spec)
         t.onData = { [weak self] data in self?.handleReceived(data) }
         t.onClosed = { [weak self] reason in self?.handlePortClosed(reason) }
+        (t as? HIDBridgeTransport)?.onNotice = { [weak self] text in
+            self?.onMain { self?.connectionNotice = text }
+        }
         try t.open()
         transport = t
 
@@ -214,6 +218,8 @@ final class SerialSession: ObservableObject {
 
     /// BLE link state of an HID session (nil for other kinds).
     var hidLinked: Bool? { hidTransport?.isLinked }
+    /// Pairing state of an HID session, and what the user has to do about it.
+    var hidPairing: (state: HIDPairing?, message: String?) { hidTransport?.pairingStatus ?? (nil, nil) }
     /// Name of the dongle an HID session settled on (empty until one is chosen).
     var hidDongleName: String? { hidTransport?.dongleName }
 

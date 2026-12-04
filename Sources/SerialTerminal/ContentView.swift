@@ -90,6 +90,7 @@ struct ContentView: View {
             Text("RX \(session.rxBytes)  TX \(session.txBytes)").foregroundStyle(.secondary)
             Text("\(session.termCols)×\(session.termRows)").foregroundStyle(.secondary)
             if session.isConnected { Text("· click terminal & type").foregroundStyle(.secondary) }
+            if let n = session.connectionNotice { Text(n).foregroundStyle(.orange).lineLimit(1) }
             if let e = session.lastError { Text(e).foregroundStyle(.red).lineLimit(1) }
             Spacer()
             Text("API 127.0.0.1:\(String(session.httpPort))").foregroundStyle(.secondary)

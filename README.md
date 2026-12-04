@@ -82,6 +82,14 @@ lists the dongles in range; pick one and the app links to it.
   several sticks you choose the right one. From the API or skill, connecting
   without a name is refused when more than one is in range.
 
+- **Pairing:** a dongle works with one computer. The first time you open it, macOS
+  asks for a PIN: type the one on the dongle's display. After that it reconnects
+  without a PIN, also when it is moved to another device. Opening a dongle from the
+  API, the skill or MCP never starts a pairing.
+- **Refused?** If the dongle is paired with another computer, hold BOOT on it for
+  5 seconds to reset it.
+- **Unpairing:** remove the dongle in macOS Bluetooth settings *and* hold BOOT on the
+  dongle for 5 seconds.
 - Whatever you type in the terminal is typed on the target, including arrows,
   Tab, Esc, Backspace and Ctrl-combinations. Paste works the same way.
 - Typing is paced at about 30 characters a second and each chunk is confirmed by
@@ -160,8 +168,8 @@ app must be running; the shim says so if it is not.
 | GET | `/ports` | | local `/dev/cu.*` devices |
 | GET | `/sshhosts` | | `~/.ssh/config` host aliases |
 | GET | `/read` | `?offset=N` | bytes since offset N (`text` + `base64`) |
-| POST | `/write` | raw body, or `{text,newline,base64}` | on hid: types the text and answers when done (`typed`) |
-| POST | `/connect` | serial: `{port,baud,dataBits,parity,stopBits}` · ssh: `{type:"ssh",host,device?,baud?,command?}` · hid: `{type:"hid",name?}` | hid links in the background; `/status` has `linked` and `dongle`. `name` is the dongle's name or id, required when several are in range |
+| POST | `/write` | raw body, or `{text,newline,base64}` | on hid: types the text and answers when done (`typed`); 409 with the reason if the dongle is not linked |
+| POST | `/connect` | serial: `{port,baud,dataBits,parity,stopBits}` · ssh: `{type:"ssh",host,device?,baud?,command?}` · hid: `{type:"hid",name?}` | hid links in the background; `/status` has `linked`, `dongle`, `pairing` (`unpaired`/`pairing`/`paired`/`refused`) and `pairingMessage`. Never starts a pairing. `name` is the dongle's name or id, required when several are in range |
 | GET | `/hiddevices` | | dongles advertising right now (3 s scan): `{dongles:[{name,rssi}]}` |
 | POST | `/hid` | `{key}` · `{combo}` · `{delay}` · `{layout}` · `{bootloader:true}` | (hid) special key, combination, key gap in ms, target layout, reboot into flash mode |
 | POST | `/disconnect` | | |

@@ -170,7 +170,16 @@ final class ControlServer {
         }
     }
 
+    /// An HID session that is not linked takes no input from the API: queueing it
+    /// would risk typing it later, after the caller has already tried again.
+    private func hidNotReady() -> (String, String, Data)? {
+        guard session.statusSnapshot().kind == "hid", session.hidLinked != true else { return nil }
+        let why = session.hidPairing.message ?? "the dongle is not linked, nothing was typed"
+        return ("409 Conflict", "application/json", Data("{\"error\":\(jsonString(why))}".utf8))
+    }
+
     private func doWrite(_ req: HTTPRequest) -> (String, String, Data) {
+        if let refusal = hidNotReady() { return refusal }
         var payload = Data()
         if req.headers["content-type"]?.contains("application/json") == true,
            let obj = try? JSONSerialization.jsonObject(with: req.body) as? [String: Any] {
@@ -210,6 +219,7 @@ final class ControlServer {
     /// HID bridge extras that have no byte form: {key}, {combo}, {delay}, {layout}.
     /// Several may be given; they are sent in that order and confirmed by the dongle.
     private func doHID(_ req: HTTPRequest) -> (String, String, Data) {
+        if let refusal = hidNotReady() { return refusal }
         let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
         guard session.statusSnapshot().kind == "hid", session.connectedNow else {
             return ("409 Conflict", "application/json",
@@ -250,6 +260,12 @@ final class ControlServer {
         if type == "hid" {
             var p = HIDParams()
             p.name = (obj["name"] as? String) ?? ""
+            p.allowPairing = false              // pairing is a human step, done in the window
+            let now = session.hidPairing
+            if session.connectedNow, now.state == .pairing, let text = now.message {
+                // Reconnecting would cancel the PIN prompt the user is answering.
+                return ("409 Conflict", "application/json", Data("{\"error\":\(jsonString(text))}".utf8))
+            }
             do {
                 try session.connect(.hid(p))
                 // The BLE link comes up in the background; /status reports "linked".
@@ -312,7 +328,10 @@ final class ControlServer {
 
     private func statusDict() -> [String: Any] {
         let s = session.statusSnapshot()
+        let pairing = session.hidPairing
         return [
+            "pairing": pairing.state?.rawValue ?? NSNull(),              // hid: unpaired/pairing/paired/refused
+            "pairingMessage": pairing.message ?? NSNull(),               // hid: what the user has to do
             "linked": session.hidLinked.map { $0 as Any } ?? NSNull(),   // hid: BLE link up?
             "dongle": session.hidDongleName.map { $0 as Any } ?? NSNull(), // hid: which dongle
             "connected": s.connected,
