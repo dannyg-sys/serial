@@ -205,6 +205,7 @@ final class HIDBridgeTransport: NSObject, Transport, CBCentralManagerDelegate, C
     private var dongleHasBond: Bool?            // what the dongle itself says
     private var subscribing = false             // waiting for the link to become secure
     private var securityRetried = false
+    private var lastConnectError: String?
     private var linked = false
     private var everLinked = false
     private var pending: [HIDMessage] = []
@@ -523,6 +524,7 @@ final class HIDBridgeTransport: NSObject, Transport, CBCentralManagerDelegate, C
     }
 
     private func link(_ p: CBPeripheral, name: String) {
+        dongleHasBond = nil                     // it may have been reset since the last link
         scanTimer?.cancel(); scanTimer = nil
         settleTimer?.cancel(); settleTimer = nil
         central?.stopScan()
@@ -539,6 +541,12 @@ final class HIDBridgeTransport: NSObject, Transport, CBCentralManagerDelegate, C
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral,
                         error: Error?) {
         self.peripheral = nil
+        // macOS still has the key of a dongle that was reset: retrying can't help.
+        if Self.isSecurityError(error) { securityFailed(error); return }
+        if let text = error?.localizedDescription, text != lastConnectError {
+            lastConnectError = text
+            emit("could not connect: \(text) — trying again")
+        }
         startScan()
     }
 
@@ -609,6 +617,7 @@ final class HIDBridgeTransport: NSObject, Transport, CBCentralManagerDelegate, C
         }
         setPairing(dongleHasBond == nil ? nil : .paired)
         securityRetried = false
+        lastConnectError = nil
         linked = true
         everLinked = true
         guardCache = nil
